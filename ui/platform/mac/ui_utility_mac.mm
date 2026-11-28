@@ -10,6 +10,8 @@
 #include "base/platform/mac/base_utilities_mac.h"
 #include "styles/style_widgets.h"
 
+#include <crl/crl_time.h>
+
 #include <QtCore/QTimer>
 #include <QtCore/QMap>
 #include <QtGui/QPainter>
@@ -18,6 +20,13 @@
 #include <QtGui/QWindow>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QTextEdit>
+#include <QtCore/QFile>
+#include <QtCore/QTextStream>
+#include <QtGui/QBackingStore>
+
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+#include <qpa/qplatformbackingstore.h>
+#endif // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
 
 #include <Cocoa/Cocoa.h>
 #include <QuartzCore/QuartzCore.h>
@@ -466,13 +475,27 @@ public:
 		}
 	}
 
+	// Changes of the surface itself or its children layout invalidate the
+	// whole capture, plain repaints only the parts they paint.
+	void queueFullRefresh() {
+		_fullRefresh = true;
+		queueRefresh();
+	}
+
 	void queueRefresh() {
 		if (!_widget->property("_td_glassWithinWindow").toBool()
 			|| _queued || _rendering) {
 			return;
 		}
 		_queued = true;
-		QTimer::singleShot(0, this, [=] { refreshContent(); });
+		// Every capture re-renders and re-uploads the surface, animations
+		// repaint at the display rate already, more only costs main thread.
+		const auto elapsed = crl::now() - _lastRefresh;
+		const auto delay = std::clamp(
+			kMinRefreshInterval - elapsed,
+			crl::time(0),
+			kMinRefreshInterval);
+		QTimer::singleShot(int(delay), this, [=] { refreshContent(); });
 	}
 
 	void refreshContent() {
@@ -480,17 +503,58 @@ public:
 		if (!_widget->isVisible() || _widget->size().isEmpty()) {
 			return;
 		}
+		_lastRefresh = crl::now();
 		const auto ratio = _widget->devicePixelRatioF();
-		QImage image(_widget->size() * ratio, QImage::Format_ARGB32_Premultiplied);
-		if (image.isNull()) {
-			return;
+		const auto pixels = _widget->size() * ratio;
+		const auto full = _fullRefresh
+			|| _capture.isNull()
+			|| (_capture.size() != pixels)
+			|| (_capture.devicePixelRatio() != ratio);
+		const auto dirty = full
+			? QRegion(_widget->rect())
+			: (_dirty & _widget->rect());
+		_fullRefresh = false;
+		_dirty = QRegion();
+		const auto render = !dirty.isEmpty()
+			|| _caretShown
+			|| focusedCaretInside();
+		if (full) {
+			_capture = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+			if (_capture.isNull()) {
+				return;
+			}
+			_capture.setDevicePixelRatio(ratio);
+			_capture.fill(Qt::transparent);
 		}
-		image.setDevicePixelRatio(ratio);
-		image.fill(Qt::transparent);
-		_rendering = true;
-		_widget->render(&image, QPoint(), QRegion(), QWidget::DrawChildren);
-		_rendering = false;
-		paintFocusedCaret(image);
+		// Only what was repainted is rendered again, a playing track or
+		// a typing animation must not redraw the whole surface each frame.
+		// The caret is drawn over the capture, so its last place is redrawn.
+		auto region = dirty;
+		if (!full && !_caretRect.isEmpty()) {
+			region += _caretRect;
+		}
+		if (render) {
+			auto p = QPainter(&_capture);
+			p.setCompositionMode(QPainter::CompositionMode_Source);
+			for (const auto &rect : region) {
+				p.fillRect(rect, Qt::transparent);
+			}
+			p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+			_rendering = true;
+			for (const auto &rect : region) {
+				_widget->render(
+					&p,
+					rect.topLeft(),
+					QRegion(rect),
+					QWidget::DrawChildren);
+			}
+			_rendering = false;
+		}
+		auto image = _capture;
+		if (render) {
+			_caretRect = paintFocusedCaret(image);
+			_caretShown = !_caretRect.isEmpty();
+		}
 		const auto window = _widget->window();
 		const auto view = reinterpret_cast<NSView*>(window->winId());
 		NSView *parent = nil;
@@ -516,7 +580,7 @@ public:
 				(kCALayerWidthSizable | kCALayerHeightSizable)];
 			[[_content layer] addSublayer:_contentLayer];
 		}
-		if (const auto cgImage = image.toCGImage()) {
+		if (const auto cgImage = render ? image.toCGImage() : nullptr) {
 			[_contentLayer setContentsScale:ratio];
 			[_contentLayer setContents:(id)cgImage];
 			CGImageRelease(cgImage);
@@ -538,23 +602,41 @@ public:
 	// The text cursor of a focused field doesn't reliably make it into
 	// the capture (input method events may hide it), and without it the
 	// captured field shows no caret at all. Draw it over the capture.
-	void paintFocusedCaret(QImage &image) const {
-		const auto focused = QApplication::focusWidget();
-		const auto edit = qobject_cast<QTextEdit*>(focused);
-		if (!edit
-			|| edit->isReadOnly()
-			|| !edit->isActiveWindow()
-			|| edit->textCursor().hasSelection()
-			|| (edit != _widget && !_widget->isAncestorOf(edit))) {
-			return;
+	[[nodiscard]] QTextEdit *focusedEditInside() const {
+		const auto edit = qobject_cast<QTextEdit*>(QApplication::focusWidget());
+		return (edit
+			&& !edit->isReadOnly()
+			&& edit->isActiveWindow()
+			&& !edit->textCursor().hasSelection()
+			&& (edit == _widget || _widget->isAncestorOf(edit)))
+			? edit
+			: nullptr;
+	}
+
+	[[nodiscard]] bool focusedCaretInside() const {
+		return focusedEditInside() != nullptr;
+	}
+
+	// Returns the painted caret rect in the surface coordinates.
+	QRect paintFocusedCaret(QImage &image) const {
+		const auto edit = focusedEditInside();
+		if (!edit) {
+			return QRect();
 		}
 		const auto viewport = edit->viewport();
 		auto caret = edit->cursorRect();
 		caret.setWidth(std::max(edit->cursorWidth(), 1));
 		caret.moveTopLeft(viewport->mapTo(_widget, caret.topLeft()));
+		const auto clip = QRect(
+			viewport->mapTo(_widget, QPoint()),
+			viewport->size());
+		caret = caret.intersected(clip);
+		if (caret.isEmpty()) {
+			return QRect();
+		}
 		auto p = QPainter(&image);
-		p.setClipRect(QRect(viewport->mapTo(_widget, QPoint()), viewport->size()));
 		p.fillRect(caret, edit->palette().color(QPalette::Text));
+		return caret;
 	}
 
 protected:
@@ -589,6 +671,9 @@ protected:
 			&& !_rendering
 			&& !WidgetGrabDepth()) {
 			clearOpaque(object);
+			const auto painted = static_cast<QWidget*>(object);
+			_dirty += static_cast<QPaintEvent*>(event)->region().translated(
+				painted->mapTo(_widget, QPoint()));
 			queueRefresh();
 			return true;
 		} else if (withinWindow && event->type() == QEvent::ChildPolished) {
@@ -605,12 +690,16 @@ protected:
 			[CATransaction setDisableActions:YES];
 			[_contentLayer setContents:nil];
 			[CATransaction commit];
+			_capture = QImage();
 		} else if (object == _widget && event->type() == QEvent::Show) {
 			[_glass setHidden:NO];
-			queueRefresh();
+			queueFullRefresh();
 		} else if (withinWindow && (event->type() == QEvent::Move
-			|| event->type() == QEvent::Resize || event->type() == QEvent::ZOrderChange)) {
-			queueRefresh();
+			|| event->type() == QEvent::Resize
+			|| event->type() == QEvent::ZOrderChange
+			|| event->type() == QEvent::Show
+			|| event->type() == QEvent::Hide)) {
+			queueFullRefresh();
 		}
 		return QObject::eventFilter(object, event);
 	}
@@ -620,11 +709,19 @@ private:
 	NSView *_glass = nil;
 	NSView *_content = nil;
 	CALayer *_contentLayer = nil;
+	static constexpr auto kMinRefreshInterval = crl::time(16);
+
 	QRect _rect;
 	QColor _background;
+	QImage _capture;
+	QRegion _dirty;
+	QRect _caretRect;
+	crl::time _lastRefresh = 0;
 	int _radius = 0;
 	bool _rendering = false;
 	bool _queued = false;
+	bool _fullRefresh = true;
+	bool _caretShown = false;
 
 };
 
@@ -684,6 +781,166 @@ void SetNativeGlassOpacity(not_null<QWidget*> widget, float64 opacity) {
 			widget->property("_td_glassBackdrop").value<void*>())) {
 		holder->setOpacity(opacity);
 	}
+}
+
+namespace {
+
+QString DescribeRect(QRect rect) {
+	return u"(%1,%2 %3x%4)"_q.arg(rect.x()).arg(rect.y()).arg(
+		rect.width()).arg(rect.height());
+}
+
+QString DescribeNSRect(NSRect rect) {
+	return DescribeRect(QRect(
+		int(NSMinX(rect)),
+		int(NSMinY(rect)),
+		int(NSWidth(rect)),
+		int(NSHeight(rect))));
+}
+
+void DumpNativeView(QTextStream &out, NSView *view, int depth) {
+	if (!view || depth > 8) {
+		return;
+	}
+	const auto layer = [view layer];
+	out << QString(depth * 2, ' ')
+		<< QString::fromUtf8(class_getName([view class]))
+		<< " frame=" << DescribeNSRect([view frame])
+		<< " flipped=" << int([view isFlipped])
+		<< " hidden=" << int([view isHidden])
+		<< " alpha=" << [view alphaValue];
+	if (layer) {
+		out << " layer=" << QString::fromUtf8(class_getName([layer class]))
+			<< " opaque=" << int([layer isOpaque])
+			<< " contents=" << int([layer contents] != nil)
+			<< " mask=" << int([layer mask] != nil)
+			<< " sublayers=" << int([[layer sublayers] count]);
+		for (CALayer *sub in [layer sublayers]) {
+			if (depth < 4) {
+				out << "\n" << QString(depth * 2 + 4, ' ') << "sublayer "
+					<< QString::fromUtf8(class_getName([sub class]))
+					<< " frame=" << DescribeNSRect(NSRectFromCGRect([sub frame]))
+					<< " opaque=" << int([sub isOpaque])
+					<< " contents=" << int([sub contents] != nil)
+					<< " hidden=" << int([sub isHidden]);
+			}
+		}
+	}
+	out << "\n";
+	for (NSView *child in [view subviews]) {
+		DumpNativeView(out, child, depth + 1);
+	}
+}
+
+void DumpWidget(
+		QTextStream &out,
+		not_null<QWidget*> window,
+		not_null<QWidget*> widget,
+		int depth) {
+	if (depth > 14) {
+		return;
+	}
+	auto properties = QStringList();
+	for (const auto &name : widget->dynamicPropertyNames()) {
+		if (name.startsWith("_td_")) {
+			properties.push_back(QString::fromLatin1(name));
+		}
+	}
+	out << QString(depth * 2, ' ')
+		<< widget->metaObject()->className()
+		<< " geo=" << DescribeRect(QRect(
+			widget->mapTo(window, QPoint()),
+			widget->size()))
+		<< " opaque=" << int(widget->testAttribute(Qt::WA_OpaquePaintEvent))
+		<< " nosysbg=" << int(widget->testAttribute(Qt::WA_NoSystemBackground))
+		<< " translucent=" << int(widget->testAttribute(Qt::WA_TranslucentBackground))
+		<< " autofill=" << int(widget->autoFillBackground())
+		<< " native=" << int(widget->testAttribute(Qt::WA_NativeWindow));
+	if (!properties.isEmpty()) {
+		out << " props=" << properties.join(',');
+	}
+	out << "\n";
+	for (const auto child : widget->children()) {
+		if (const auto w = qobject_cast<QWidget*>(child)) {
+			if (w->isVisible() && !w->isWindow()) {
+				DumpWidget(out, window, w, depth + 1);
+			}
+		}
+	}
+}
+
+void DumpBackingStoreAlpha(QTextStream &out, not_null<QWidget*> window) {
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	const auto store = window->backingStore();
+	const auto handle = store ? store->handle() : nullptr;
+	const auto image = handle ? handle->toImage() : QImage();
+	if (image.isNull()) {
+		out << "backing store image: none\n";
+		return;
+	}
+	const auto converted = image.convertToFormat(
+		QImage::Format_ARGB32_Premultiplied);
+	const auto ratio = converted.devicePixelRatio();
+	out << "backing store image: " << converted.width() << "x"
+		<< converted.height() << " ratio=" << ratio << "\n";
+	// Average alpha of thirds of each band, enough to see the holes
+	// without keeping any of the actual window content.
+	const auto band = std::max(int(4 * ratio), 1);
+	for (auto y = 0; y < converted.height(); y += band) {
+		int sums[3] = { 0, 0, 0 };
+		int counts[3] = { 0, 0, 0 };
+		for (auto dy = 0; dy != band && y + dy < converted.height(); ++dy) {
+			const auto line = reinterpret_cast<const QRgb*>(
+				converted.constScanLine(y + dy));
+			for (auto x = 0; x < converted.width(); x += 2) {
+				const auto third = std::min(x * 3 / converted.width(), 2);
+				sums[third] += qAlpha(line[x]);
+				++counts[third];
+			}
+		}
+		out << "y=" << int(y / ratio) << " alpha=";
+		for (auto i = 0; i != 3; ++i) {
+			out << (counts[i] ? (sums[i] / counts[i]) : -1)
+				<< ((i < 2) ? "," : "");
+		}
+		out << "\n";
+	}
+#else // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	out << "backing store image: unavailable\n";
+#endif // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+}
+
+} // namespace
+
+void DumpNativeGlassDiagnostics(
+		not_null<QWidget*> window,
+		const QString &path) {
+	auto file = QFile(path);
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		return;
+	}
+	auto out = QTextStream(&file);
+	const auto view = reinterpret_cast<NSView*>(window->winId());
+	NSWindow *native = [view window];
+	out << "qt window geo=" << DescribeRect(window->geometry())
+		<< " dpr=" << window->devicePixelRatioF() << "\n";
+	if (native) {
+		out << "nswindow opaque=" << int([native isOpaque])
+			<< " bgalpha=" << [[native backgroundColor] alphaComponent]
+			<< " styleMask=" << quint64([native styleMask])
+			<< " titlebarTransparent=" << int([native titlebarAppearsTransparent])
+			<< " frame=" << DescribeNSRect([native frame])
+			<< " contentLayout=" << DescribeNSRect([native contentLayoutRect])
+			<< " toolbar=" << int([native toolbar] != nil) << "\n";
+		out << "qt view=" << QString::fromUtf8(class_getName([view class]))
+			<< " is contentView=" << int([native contentView] == view) << "\n";
+		out << "--- native views from theme frame\n";
+		DumpNativeView(out, [[native contentView] superview], 0);
+	}
+	out << "--- qt widgets\n";
+	DumpWidget(out, window, window, 0);
+	out << "--- backing store alpha by row (left,middle,right thirds)\n";
+	DumpBackingStoreAlpha(out, window);
 }
 
 bool IsMaximizedNatively(not_null<QWidget*> window) {

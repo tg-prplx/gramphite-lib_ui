@@ -83,12 +83,19 @@ void SetNativeGlass(
 	int radius,
 	const QColor &background);
 void SetNativeGlassOpacity(not_null<QWidget*> widget, float64 opacity);
+
+// Writes the native view tree, the widget tree and the transparency of
+// what Qt painted, to debug glass surfaces without seeing the screen.
+void DumpNativeGlassDiagnostics(
+	not_null<QWidget*> window,
+	const QString &path);
 #else
 [[nodiscard]] inline bool NativeGlassSupported() { return false; }
 [[nodiscard]] inline bool HasNativeGlass(const QWidget*) { return false; }
 inline void InitNativeGlassWithinWindow(not_null<QWidget*>) {}
 inline void SetNativeGlass(not_null<QWidget*>, QRect, int, const QColor&) {}
 inline void SetNativeGlassOpacity(not_null<QWidget*>, float64) {}
+inline void DumpNativeGlassDiagnostics(not_null<QWidget*>, const QString&) {}
 #endif
 
 struct SystemTextReplaceResult {
